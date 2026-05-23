@@ -1,5 +1,6 @@
 const express = require("express");
 const mongoose = require("mongoose");
+const https = require("https");
 const jwtAuth = require("../lib/jwtAuth");
 
 const User = require("../db/User");
@@ -10,8 +11,311 @@ const Recruiter = require("../db/Recruiter");
 const Job = require("../db/Job");
 const Application = require("../db/Application");
 const Rating = require("../db/Rating");
+const SavedJob = require("../db/SavedJob");
+const Notification = require("../db/Notification");
 
 const router = express.Router();
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+const chatRateLimits = new Map();
+
+const normalize = (value) =>
+  String(value || "")
+    .toLowerCase()
+    .trim();
+
+const uniqueWords = (items) =>
+  [...new Set((items || []).map(normalize).filter(Boolean))];
+
+const calculateMatch = (applicant, job) => {
+  const applicantSkills = uniqueWords(applicant?.skills || []);
+  const jobSkills = uniqueWords(job?.skillsets || []);
+  const matchedSkills = jobSkills.filter((skill) => applicantSkills.includes(skill));
+  const missingSkills = jobSkills.filter((skill) => !applicantSkills.includes(skill));
+  const skillScore = jobSkills.length
+    ? Math.round((matchedSkills.length / jobSkills.length) * 75)
+    : 35;
+  const ratingScore =
+    applicant?.rating && applicant.rating > 0 ? Math.min(15, Math.round(applicant.rating * 3)) : 5;
+  const profileScore = Math.min(
+    10,
+    (applicant?.resume ? 4 : 0) +
+      ((applicant?.education || []).length ? 3 : 0) +
+      (applicantSkills.length >= 3 ? 3 : applicantSkills.length)
+  );
+  const score = Math.min(100, skillScore + ratingScore + profileScore);
+
+  return {
+    score,
+    matchedSkills,
+    missingSkills,
+    recommendation:
+      score >= 80 ? "Strong match" : score >= 60 ? "Good match" : score >= 40 ? "Partial match" : "Low match",
+  };
+};
+
+const generateSop = ({ applicant, job, tone = "professional" }) => {
+  const name = applicant?.name || "I";
+  const skills = (applicant?.skills || []).slice(0, 5).join(", ") || "relevant skills";
+  const title = job?.title || "this role";
+  const company = job?.recruiter?.name || "your organization";
+
+  return `Dear Hiring Team,\n\nI am interested in the ${title} opportunity at ${company}. My background includes ${skills}, and I am confident these strengths can help me contribute quickly to the responsibilities of this role.\n\nWhat attracts me most is the chance to work on meaningful problems while continuing to grow in a ${tone} environment. I bring a strong learning mindset, clear communication, and ownership toward the work I take up.\n\nThank you for considering my application. I would appreciate the opportunity to discuss how my profile fits this position.`;
+};
+
+const analyzeApplicantProfile = (applicant) => {
+  const skills = uniqueWords(applicant?.skills || []);
+  const educationCount = (applicant?.education || []).length;
+  const score = Math.min(
+    100,
+    35 + Math.min(30, skills.length * 5) + (educationCount ? 15 : 0) + (applicant?.resume ? 20 : 0)
+  );
+
+  return {
+    score,
+    strengths: [
+      skills.length ? `Skills listed: ${skills.slice(0, 6).join(", ")}` : "Add core technical skills",
+      educationCount ? "Education history is present" : "Education history is missing",
+      applicant?.resume ? "Resume is uploaded" : "Resume is not uploaded",
+    ],
+    suggestions: [
+      skills.length < 5 ? "Add at least 5 searchable skills to improve matching." : "Keep skills focused on roles you want.",
+      !applicant?.resume ? "Upload a PDF resume so recruiters can review your profile." : "Keep your resume updated with recent projects.",
+      "Add measurable achievements, project links, and role-specific keywords.",
+    ],
+  };
+};
+
+const generateWithGemini = (prompt) =>
+  new Promise((resolve, reject) => {
+    if (!GEMINI_API_KEY) {
+      return reject(new Error("GEMINI_API_KEY is not configured"));
+    }
+
+    const payload = JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: prompt }],
+        },
+      ],
+      generationConfig: {
+        temperature: 0.65,
+        maxOutputTokens: 900,
+      },
+    });
+
+    const request = https.request(
+      {
+        hostname: "generativelanguage.googleapis.com",
+        path: `/v1beta/models/${GEMINI_MODEL}:generateContent`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+          "x-goog-api-key": GEMINI_API_KEY,
+        },
+      },
+      (response) => {
+        let body = "";
+        response.on("data", (chunk) => {
+          body += chunk;
+        });
+        response.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+              return reject(new Error(parsed.error?.message || "Gemini request failed"));
+            }
+
+            const text = (parsed.candidates?.[0]?.content?.parts || [])
+              .map((part) => part.text)
+              .filter(Boolean)
+              .join("\n")
+              .trim();
+
+            if (!text) {
+              return reject(new Error("Gemini returned an empty response"));
+            }
+
+            resolve(text);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+
+    request.setTimeout(10000, () => {
+      request.destroy();
+      reject(new Error("Gemini request timed out"));
+    });
+    request.on("error", reject);
+    request.write(payload);
+    request.end();
+  });
+
+const chatRateLimit = (req, res, next) => {
+  const key = req.ip || "anonymous";
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxRequests = 12;
+  const current = chatRateLimits.get(key) || [];
+  const recent = current.filter((time) => now - time < windowMs);
+
+  if (recent.length >= maxRequests) {
+    return res.status(429).json({ message: "Too many chat messages. Please wait a moment." });
+  }
+
+  recent.push(now);
+  chatRateLimits.set(key, recent);
+  next();
+};
+
+const getJobQueryOptions = (query = {}) => {
+  const findParams = {};
+  const sortParams = {};
+
+  if (query.q && query.q.trim()) {
+    findParams.title = {
+      $regex: new RegExp(query.q.trim(), "i"),
+    };
+  }
+
+  if (query.jobType) {
+    const jobTypes = Array.isArray(query.jobType) ? query.jobType : [query.jobType];
+    findParams.jobType = { $in: jobTypes };
+  }
+
+  if (query.salaryMin || query.salaryMax) {
+    findParams.salary = {};
+    if (query.salaryMin) {
+      findParams.salary.$gte = parseInt(query.salaryMin);
+    }
+    if (query.salaryMax) {
+      findParams.salary.$lte = parseInt(query.salaryMax);
+    }
+  }
+
+  if (query.duration) {
+    findParams.duration = { $lt: parseInt(query.duration) };
+  }
+
+  if (query.asc) {
+    const fields = Array.isArray(query.asc) ? query.asc : [query.asc];
+    fields.forEach((key) => (sortParams[key] = 1));
+  }
+
+  if (query.desc) {
+    const fields = Array.isArray(query.desc) ? query.desc : [query.desc];
+    fields.forEach((key) => (sortParams[key] = -1));
+  }
+
+  return { findParams, sortParams };
+};
+
+const getJobsWithRecruiters = async (findParams, sortParams) => {
+  const pipeline = [
+    {
+      $lookup: {
+        from: "recruiterinfos",
+        localField: "userId",
+        foreignField: "userId",
+        as: "recruiter",
+      },
+    },
+    {
+      $unwind: {
+        path: "$recruiter",
+        preserveNullAndEmptyArrays: true,
+      },
+    },
+    { $match: findParams || {} },
+  ];
+
+  if (Object.keys(sortParams).length > 0) {
+    pipeline.push({ $sort: sortParams });
+  }
+
+  return Job.aggregate(pipeline);
+};
+
+router.get("/public/jobs", async (req, res) => {
+  try {
+    const { findParams, sortParams } = getJobQueryOptions(req.query);
+    const jobs = await getJobsWithRecruiters(findParams, sortParams);
+    res.json(jobs || []);
+  } catch (err) {
+    res.status(500).json({ message: "Something went wrong", error: err.message });
+  }
+});
+
+router.get("/public/jobs/:id", async (req, res) => {
+  try {
+    const job = await Job.findOne({ _id: req.params.id });
+    if (!job) {
+      return res.status(404).json({ message: "Job does not exist" });
+    }
+
+    const recruiter = await Recruiter.findOne({ userId: job.userId });
+    const similarJobs = await Job.find({
+      _id: { $ne: job._id },
+      deadline: { $gt: new Date() },
+      $or: [
+        { jobType: job.jobType },
+        { skillsets: { $in: job.skillsets || [] } },
+        { userId: job.userId },
+      ],
+    })
+      .sort({ dateOfPosting: -1 })
+      .limit(4);
+
+    res.json({
+      ...job.toObject(),
+      recruiter,
+      similarJobs,
+    });
+  } catch (err) {
+    res.status(400).json({ message: "Error loading job", error: err.message });
+  }
+});
+
+router.post("/ai/chat", chatRateLimit, async (req, res) => {
+  try {
+    const message = String(req.body.message || "").trim();
+    if (!message) {
+      return res.status(400).json({ message: "Message is required" });
+    }
+
+    const jobs = await Job.find({ deadline: { $gt: new Date() } })
+      .sort({ dateOfPosting: -1 })
+      .limit(8);
+    const jobContext = jobs
+      .map(
+        (job) =>
+          `- ${job.title} | ${job.jobType} | ${job.location || "Remote"} | Rs. ${job.salary}/month | skills: ${(job.skillsets || []).join(", ")}`
+      )
+      .join("\n");
+
+    const prompt = `You are the job portal assistant for a MERN job board.
+Help users with job search, profile preparation, applications, recruiter workflows, and platform navigation.
+Keep answers concise, practical, and friendly. If a user asks to apply, explain they must log in or sign up first.
+Use these current open jobs when relevant:
+${jobContext || "No open jobs available right now."}
+
+User message:
+${message}`;
+
+    const reply = await generateWithGemini(prompt).catch((err) => {
+      console.error("Gemini chat error:", err.message);
+      return "I can help with job search, profiles, applications, and recruiter tasks. Please ask a specific question, and log in or sign up before applying to a job.";
+    });
+
+    res.json({ reply });
+  } catch (err) {
+    res.status(500).json({ message: "Error generating chat response", error: err.message });
+  }
+});
 
 // To add new job
 router.post("/jobs", jwtAuth, (req, res) => {
@@ -29,6 +333,9 @@ router.post("/jobs", jwtAuth, (req, res) => {
   let job = new Job({
     userId: user._id,
     title: data.title,
+    description: data.description,
+    location: data.location,
+    experienceLevel: data.experienceLevel,
     maxApplicants: data.maxApplicants,
     maxPositions: data.maxPositions,
     dateOfPosting: data.dateOfPosting,
@@ -137,6 +444,19 @@ router.get("/jobs", jwtAuth, async (req, res) => {
       return res.status(404).json({ message: "No job found" });
     }
 
+    if (user.type === "applicant") {
+      const applicant = await JobApplicant.findOne({ userId: user._id });
+      const savedJobs = await SavedJob.find({ userId: user._id });
+      const savedJobIds = savedJobs.map((item) => String(item.jobId));
+      return res.json(
+        jobs.map((job) => ({
+          ...job,
+          match: calculateMatch(applicant, job),
+          saved: savedJobIds.includes(String(job._id)),
+        }))
+      );
+    }
+
     res.json(jobs);
     // console.log("✅ Jobs found:", jobs);
   } catch (err) {
@@ -145,21 +465,272 @@ router.get("/jobs", jwtAuth, async (req, res) => {
   }
 });
 
-// to get info about a particular job
-router.get("/jobs/:id", jwtAuth, (req, res) => {
-  Job.findOne({ _id: req.params.id })
-    .then((job) => {
-      if (job == null) {
-        res.status(400).json({
-          message: "Job does not exist",
-        });
-        return;
-      }
-      res.json(job);
-    })
-    .catch((err) => {
-      res.status(400).json(err);
+router.get("/dashboard", jwtAuth, async (req, res) => {
+  try {
+    const user = req.user;
+
+    if (user.type === "recruiter") {
+    const [jobs, applications, unreadNotifications] = await Promise.all([
+        Job.find({ userId: user._id }),
+        Application.find({ recruiterId: user._id }),
+        Notification.countDocuments({ userId: user._id, read: false }),
+      ]);
+      const jobAnalytics = jobs
+        .map((job) => {
+          const related = applications.filter((app) => String(app.jobId) === String(job._id));
+          return {
+            _id: job._id,
+            title: job.title,
+            applicants: related.length,
+            shortlisted: related.filter((app) => app.status === "shortlisted").length,
+            accepted: related.filter((app) => app.status === "accepted").length,
+            openPositions: Math.max(0, (job.maxPositions || 0) - (job.acceptedCandidates || 0)),
+          };
+        })
+        .sort((a, b) => b.applicants - a.applicants)
+        .slice(0, 5);
+
+      return res.json({
+        type: "recruiter",
+        stats: {
+          jobsPosted: jobs.length,
+          totalApplications: applications.length,
+          pendingApplications: applications.filter((app) => app.status === "applied").length,
+          acceptedCandidates: applications.filter((app) => app.status === "accepted").length,
+          unreadNotifications,
+        },
+        recentApplications: applications.slice(-5).reverse(),
+        jobAnalytics,
+      });
+    }
+
+    const [applicant, applications, savedJobs, unreadNotifications] = await Promise.all([
+      JobApplicant.findOne({ userId: user._id }),
+      Application.find({ userId: user._id }),
+      SavedJob.countDocuments({ userId: user._id }),
+      Notification.countDocuments({ userId: user._id, read: false }),
+    ]);
+
+    const jobs = await Job.find({ deadline: { $gt: new Date() } }).limit(12);
+    const recommendedJobs = jobs
+      .map((job) => ({
+        ...job.toObject(),
+        match: calculateMatch(applicant, job),
+      }))
+      .sort((a, b) => b.match.score - a.match.score)
+      .slice(0, 5);
+
+    res.json({
+      type: "applicant",
+      stats: {
+        totalApplications: applications.length,
+        activeApplications: applications.filter((app) =>
+          ["applied", "shortlisted"].includes(app.status)
+        ).length,
+        acceptedApplications: applications.filter((app) => app.status === "accepted").length,
+        savedJobs,
+        unreadNotifications,
+        profileScore: analyzeApplicantProfile(applicant).score,
+      },
+      profileChecklist: [
+        { label: "Add at least 5 skills", done: (applicant?.skills || []).length >= 5 },
+        { label: "Upload resume", done: Boolean(applicant?.resume) },
+        { label: "Add education history", done: Boolean((applicant?.education || []).length) },
+        { label: "Upload profile photo", done: Boolean(applicant?.profile) },
+      ],
+      recommendedJobs,
     });
+  } catch (err) {
+    res.status(500).json({ message: "Error loading dashboard", error: err.message });
+  }
+});
+
+router.get("/saved-jobs", jwtAuth, async (req, res) => {
+  try {
+    if (req.user.type !== "applicant") {
+      return res.status(401).json({ message: "Only applicants can save jobs" });
+    }
+
+    const savedJobs = await SavedJob.aggregate([
+      { $match: { userId: req.user._id } },
+      {
+        $lookup: {
+          from: "jobs",
+          localField: "jobId",
+          foreignField: "_id",
+          as: "job",
+        },
+      },
+      { $unwind: "$job" },
+      {
+        $lookup: {
+          from: "recruiterinfos",
+          localField: "job.userId",
+          foreignField: "userId",
+          as: "recruiter",
+        },
+      },
+      { $unwind: { path: "$recruiter", preserveNullAndEmptyArrays: true } },
+      { $sort: { createdAt: -1 } },
+    ]);
+
+    res.json(savedJobs);
+  } catch (err) {
+    res.status(500).json({ message: "Error loading saved jobs", error: err.message });
+  }
+});
+
+router.post("/saved-jobs/:jobId", jwtAuth, async (req, res) => {
+  try {
+    if (req.user.type !== "applicant") {
+      return res.status(401).json({ message: "Only applicants can save jobs" });
+    }
+
+    await SavedJob.updateOne(
+      { userId: req.user._id, jobId: req.params.jobId },
+      { $setOnInsert: { userId: req.user._id, jobId: req.params.jobId } },
+      { upsert: true }
+    );
+    res.json({ message: "Job saved successfully" });
+  } catch (err) {
+    res.status(400).json({ message: "Error saving job", error: err.message });
+  }
+});
+
+router.delete("/saved-jobs/:jobId", jwtAuth, async (req, res) => {
+  try {
+    await SavedJob.deleteOne({ userId: req.user._id, jobId: req.params.jobId });
+    res.json({ message: "Job removed from saved jobs" });
+  } catch (err) {
+    res.status(400).json({ message: "Error removing saved job", error: err.message });
+  }
+});
+
+router.post("/ai/sop", jwtAuth, async (req, res) => {
+  try {
+    const [applicant, job] = await Promise.all([
+      JobApplicant.findOne({ userId: req.user._id }),
+      Job.findOne({ _id: req.body.jobId }),
+    ]);
+
+    if (!job) {
+      return res.status(404).json({ message: "Job does not exist" });
+    }
+
+    const recruiter = await Recruiter.findOne({ userId: job.userId });
+    const applicantSkills = (applicant?.skills || []).join(", ") || "relevant skills";
+    const prompt = `Write a concise, professional statement of purpose for a job application.
+
+Applicant name: ${applicant?.name || "Applicant"}
+Applicant skills: ${applicantSkills}
+Job title: ${job.title}
+Company/recruiter: ${recruiter?.name || "the company"}
+Job type: ${job.jobType}
+Required skills: ${(job.skillsets || []).join(", ")}
+
+Rules:
+- Maximum 220 words.
+- No fake experience or unsupported claims.
+- Use a confident but natural tone.
+- Return only the SOP text.`;
+
+    const sop = await generateWithGemini(prompt).catch(() =>
+      generateSop({ applicant, job: { ...job.toObject(), recruiter }, tone: req.body.tone })
+    );
+
+    res.json({
+      sop,
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Error generating SOP", error: err.message });
+  }
+});
+
+router.post("/ai/job-description", jwtAuth, async (req, res) => {
+  try {
+    const data = req.body;
+    const skills = (data.skillsets || []).join(", ") || "the required skills";
+    const prompt = `Create a polished job description for a job portal listing.
+
+Job title: ${data.title || "Professional"}
+Job type: ${data.jobType || "Full Time"}
+Location: ${data.location || "Remote"}
+Experience level: ${data.experienceLevel || "Any"}
+Duration: ${data.duration ? `${data.duration} months` : "Flexible"}
+Salary: ${data.salary ? `₹${data.salary} per month` : "Not specified"}
+Skills: ${skills}
+
+Rules:
+- Use clear sections: Overview, Responsibilities, Requirements.
+- Keep it practical and recruiter-ready.
+- Avoid exaggerated promises.
+- Return only the job description text.`;
+
+    const fallback = `We are hiring a ${data.title || "talented professional"} for a ${
+      data.jobType || "Full Time"
+    } role. The ideal candidate should be comfortable with ${skills}, communicate clearly, and take ownership of assigned work.\n\nResponsibilities:\n- Build and deliver high-quality work aligned with business goals.\n- Collaborate with team members and stakeholders.\n- Follow clean, maintainable practices and meet agreed timelines.\n\nRequirements:\n- Practical knowledge of ${skills}.\n- Strong problem-solving ability.\n- Willingness to learn and adapt quickly.`;
+
+    const description = await generateWithGemini(prompt).catch((err) => {
+      console.error("Gemini job description error:", err.message);
+      return fallback;
+    });
+
+    res.json({ description });
+  } catch (err) {
+    res.status(500).json({ message: "Error generating description", error: err.message });
+  }
+});
+
+router.post("/ai/resume-analysis", jwtAuth, async (req, res) => {
+  try {
+    const applicant = await JobApplicant.findOne({ userId: req.user._id });
+    res.json(analyzeApplicantProfile(applicant));
+  } catch (err) {
+    res.status(500).json({ message: "Error analyzing profile", error: err.message });
+  }
+});
+
+// to get info about a particular job
+router.get("/jobs/:id", jwtAuth, async (req, res) => {
+  try {
+    const job = await Job.findOne({ _id: req.params.id });
+    if (job == null) {
+      return res.status(400).json({
+        message: "Job does not exist",
+      });
+    }
+
+    const recruiter = await Recruiter.findOne({ userId: job.userId });
+    let match = null;
+    let saved = false;
+    const similarJobs = await Job.find({
+      _id: { $ne: job._id },
+      deadline: { $gt: new Date() },
+      $or: [
+        { jobType: job.jobType },
+        { skillsets: { $in: job.skillsets || [] } },
+        { userId: job.userId },
+      ],
+    })
+      .sort({ dateOfPosting: -1 })
+      .limit(4);
+
+    if (req.user.type === "applicant") {
+      const applicant = await JobApplicant.findOne({ userId: req.user._id });
+      match = calculateMatch(applicant, job);
+      saved = Boolean(await SavedJob.findOne({ userId: req.user._id, jobId: job._id }));
+    }
+
+    res.json({
+      ...job.toObject(),
+      recruiter,
+      match,
+      saved,
+      similarJobs,
+    });
+  } catch (err) {
+    res.status(400).json(err);
+  }
 });
 
 // to update info of a particular job
@@ -467,7 +1038,13 @@ router.post("/jobs/:id/applications", jwtAuth, (req, res) => {
                           });
                           application
                             .save()
-                            .then(() => {
+                            .then(async () => {
+                              await Notification.create({
+                                userId: job.userId,
+                                title: "New application",
+                                message: `${user.email || "An applicant"} applied for ${job.title}`,
+                                type: "application",
+                              });
                               res.json({
                                 message: "Job application successful",
                               });
@@ -557,10 +1134,10 @@ router.get("/applications", jwtAuth, (req, res) => {
         from: "jobapplicantinfos",
         localField: "userId",
         foreignField: "userId",
-        as: "jobApplicant",
+        as: "applicant",
       },
     },
-    { $unwind: "$jobApplicant" },
+    { $unwind: "$applicant" },
     {
       $lookup: {
         from: "jobs",
@@ -680,6 +1257,12 @@ router.put("/applications/:id", jwtAuth, (req, res) => {
                             }
                           )
                             .then(() => {
+                              Notification.create({
+                                userId: application.userId,
+                                title: "Application accepted",
+                                message: `Your application for ${job.title} was accepted`,
+                                type: "application",
+                              }).catch(() => {});
                               res.json({
                                 message: `Application ${status} successfully`,
                               });
@@ -733,6 +1316,12 @@ router.put("/applications/:id", jwtAuth, (req, res) => {
             });
             return;
           }
+          Notification.create({
+            userId: application.userId,
+            title: "Application updated",
+            message: `Your application status changed to ${status}`,
+            type: "application",
+          }).catch(() => {});
           if (status === "finished") {
             res.json({
               message: `Job ${status} successfully`,
@@ -869,7 +1458,12 @@ router.get("/applicants", jwtAuth, (req, res) => {
           message: "No applicants found",
         });
       }
-      res.json(applications);
+      res.json(
+        applications.map((application) => ({
+          ...application,
+          match: calculateMatch(application.jobApplicant, application.job),
+        }))
+      );
     })
     .catch((err) => {
       console.error("Error fetching applicants:", err);
@@ -1254,6 +1848,26 @@ router.put("/applicants", jwtAuth, async (req, res) => {
     res.json({ message: "Applicant updated", data: updatedApplicant });
   } catch (err) {
     res.status(500).json({ message: "Error updating applicant" });
+  }
+});
+
+router.get("/notifications", jwtAuth, async (req, res) => {
+  try {
+    const notifications = await Notification.find({ userId: req.user._id })
+      .sort({ createdAt: -1 })
+      .limit(20);
+    res.json(notifications);
+  } catch (err) {
+    res.status(500).json({ message: "Error loading notifications", error: err.message });
+  }
+});
+
+router.put("/notifications/read", jwtAuth, async (req, res) => {
+  try {
+    await Notification.updateMany({ userId: req.user._id, read: false }, { $set: { read: true } });
+    res.json({ message: "Notifications marked as read" });
+  } catch (err) {
+    res.status(500).json({ message: "Error updating notifications", error: err.message });
   }
 });
 

@@ -10,6 +10,18 @@ let schema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    description: {
+      type: String,
+      default: "",
+    },
+    location: {
+      type: String,
+      default: "Remote",
+    },
+    experienceLevel: {
+      type: String,
+      default: "Any",
+    },
     maxApplicants: {
       type: Number,
       validate: [

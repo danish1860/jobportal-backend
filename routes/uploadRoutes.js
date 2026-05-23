@@ -1,8 +1,9 @@
 const express  = require("express");
 const multer   = require("multer");
-const jwtAuth  = require("../lib/jwtAuth");          
+const jwtAuth  = require("../lib/jwtAuth");
 const { resumeStorage, profileStorage } = require("../utils/cloudinaryConfig");
 const JobApplicant = require("../db/JobApplicant");
+const Recruiter = require("../db/Recruiter");
 
 const router = express.Router();
 
@@ -39,7 +40,8 @@ router.post(
     if (!req.file) return res.status(400).json({ message: "Invalid file" });
 
     try {
-      await JobApplicant.findOneAndUpdate(
+      const Model = req.user.type === "recruiter" ? Recruiter : JobApplicant;
+      await Model.findOneAndUpdate(
         { userId: req.user._id },
         { profile: req.file.path },
         { new: true, upsert: false }

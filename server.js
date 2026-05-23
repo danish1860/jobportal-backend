@@ -43,7 +43,7 @@ mongoose
   .then(() => {
     console.log("✅ Connected to MongoDB");
 
-    // 🧠 Log which DB you're connected to
+    
     console.log(`📦 Using database: ${mongoose.connection.name}`);
 
     const PORT = process.env.PORT || 4444;

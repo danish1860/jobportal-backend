@@ -32,6 +32,7 @@ router.post("/signup", async (req, res) => {
         name: data.name,
         contactNumber: data.contactNumber || "",
         bio: data.bio || "",
+        profile: data.profile || "",
       });
     } else {
       userDetails = new JobApplicant({
